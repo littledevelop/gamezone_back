@@ -74,7 +74,7 @@ const createCameraAgent = async ({
             device_token_hash,
             status
         )
-        VALUES (?, ?, ?, ?, 'active')`,
+        VALUES (?, ?, ?, ?, 'pending')`,
         [
             deviceUuid,
             deviceName.trim(),
@@ -140,6 +140,21 @@ const disableCameraAgent = async (agentId) => {
     return result.affectedRows > 0;
 };
 
+// =====================================================
+// ACTIVATE CAMERA AGENT
+// Admin only
+// =====================================================
+
+const activateCameraAgent = async (agentId) => {
+    const [result] = await db.query(
+        `UPDATE camera_agents
+         SET status = 'active'
+         WHERE id = ? AND status = 'pending'`,
+        [agentId]
+    );
+
+    return result.affectedRows > 0;
+};
 // =====================================================
 // AUTHENTICATE CONNECTED WINDOWS AGENT
 // =====================================================
@@ -432,6 +447,7 @@ module.exports = {
     createCameraAgent,
     getAllCameraAgents,
     disableCameraAgent,
+    activateCameraAgent,
     initializeCameraAgentWebSocket,
     sendCommandToAgent,
     getOnlineAgentIds,

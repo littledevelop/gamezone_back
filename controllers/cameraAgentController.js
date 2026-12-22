@@ -110,8 +110,122 @@ const disableCameraAgent = async (req, res) => {
     }
 };
 
+// =====================================================
+// ACTIVATE CAMERA AGENT
+// Admin only
+// =====================================================
+
+
+const activateCameraAgent = async (req, res) => {
+    try {
+        const agentId = Number(req.params.id);
+
+        if (!Number.isSafeInteger(agentId) || agentId <= 0) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid Camera Agent ID"
+            });
+        }
+
+        const activated = await cameraAgentService.activateCameraAgent(agentId);
+
+        if (!activated) {
+            return res.status(404).json({
+                success: false,
+                message: "Camera Agent not found or not pending"
+            });
+        }
+
+        return res.status(200).json({
+            success: true,
+            message: "Camera Agent activated successfully"
+        });
+
+    } catch (error) {
+        console.error("Activate Camera Agent Error:", error.message);
+
+        return res.status(500).json({
+            success: false,
+            message: "Failed to activate Camera Agent"
+        });
+    }
+};
+
+
+// =====================================================
+// SEND COMMAND TO CAMERA AGENT
+// Admin only
+// =====================================================
+
+const sendCameraCommand = async (req, res) => {
+    try {
+        const agentId = Number(req.params.id);
+        const { command, payload } = req.body || {};
+
+        if (!Number.isSafeInteger(agentId) || agentId <= 0) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid Camera Agent ID"
+            });
+        }
+
+        const allowedCommands = [
+            "start_recording",
+            "capture_photo",
+            "stop_session"
+        ];
+
+        if (!allowedCommands.includes(command)) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid camera command"
+            });
+        }
+
+        if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+            return res.status(400).json({
+                success: false,
+                message: "Command payload is required"
+            });
+        }
+
+        const requestId = require("crypto").randomUUID();
+
+        const sent = cameraAgentService.sendCommandToAgent(agentId, {
+            type: "command",
+            requestId,
+            command,
+            payload
+        });
+
+        if (!sent) {
+            return res.status(409).json({
+                success: false,
+                message: "Camera Agent is offline"
+            });
+        }
+
+        return res.status(200).json({
+            success: true,
+            message: "Command sent to Camera Agent",
+            requestId
+        });
+
+    } catch (error) {
+        console.error("Send Camera Command Error:", error.message);
+
+        return res.status(500).json({
+            success: false,
+            message: "Failed to send Camera Agent command"
+        });
+    }
+};
+
+
 module.exports = {
     createCameraAgent,
     getAllCameraAgents,
-    disableCameraAgent
+    disableCameraAgent,
+    activateCameraAgent,
+    sendCameraCommand,
 };
