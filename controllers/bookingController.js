@@ -1,5 +1,6 @@
 
 const db = require("../config/db");
+const { getTodayInIndia } = require("../utils/dateOnly");
 
 // ==================================================
 // STAFF GAME PERMISSION
@@ -289,25 +290,7 @@ const validateBookingData = async (bookingData) => {
         ].join("-")
         : String(expiryValue || "").slice(0, 10);
 
-    const indiaDateParts = new Intl.DateTimeFormat(
-        "en-GB",
-        {
-            timeZone: "Asia/Kolkata",
-            year: "numeric",
-            month: "2-digit",
-            day: "2-digit"
-        }
-    ).formatToParts(new Date());
-
-    const dateParts = Object.fromEntries(
-        indiaDateParts.map((part) => [
-            part.type,
-            part.value
-        ])
-    );
-
-    const todayDateString =
-        `${dateParts.year}-${dateParts.month}-${dateParts.day}`;
+    const todayDateString = getTodayInIndia();
 
     if (
         !/^\d{4}-\d{2}-\d{2}$/.test(expiryDate) ||

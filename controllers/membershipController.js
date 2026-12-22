@@ -1,4 +1,6 @@
 const db = require("../config/db.js");
+const { getTodayInIndia } = require("../utils/dateOnly");
+const { isMembershipCurrent } = require("../utils/membershipStatus");
 
 
 // =====================================================
@@ -7,6 +9,7 @@ const db = require("../config/db.js");
 
 const getAllMemberships = async (req, res) => {
     try {
+        const today = getTodayInIndia();
 
         const [memberships] = await db.query(`
             SELECT 
@@ -20,7 +23,12 @@ const getAllMemberships = async (req, res) => {
                 mt.price,
                 m.start_date,
                 m.expiry_date,
-                m.status,
+                CASE
+                    WHEN m.status = 'active'
+                        AND (m.expiry_date IS NULL OR m.expiry_date < ?)
+                    THEN 'expired'
+                    ELSE m.status
+                END AS status,
                 m.auto_renew,
                 m.created_at,
                 m.updated_at
@@ -30,7 +38,7 @@ const getAllMemberships = async (req, res) => {
             INNER JOIN membership_types mt
                 ON m.membership_type_id = mt.id
             ORDER BY m.id DESC
-        `);
+        `, [today]);
 
         return res.status(200).json({
             success: true,
@@ -57,6 +65,7 @@ const getAllMemberships = async (req, res) => {
 const getMyMembership = async (req, res) => {
     try {
         const userId = req.user.id;
+        const today = getTodayInIndia();
 
         const [memberships] = await db.query(`
             SELECT 
@@ -75,9 +84,10 @@ const getMyMembership = async (req, res) => {
                 ON m.membership_type_id = mt.id
             WHERE m.user_id = ?
             AND m.status = 'active'
+            AND m.expiry_date >= ?
             ORDER BY m.id DESC
             LIMIT 1
-        `, [userId]);
+        `, [userId, today]);
 
         if (memberships.length === 0) {
             return res.status(200).json({
@@ -109,6 +119,7 @@ const getMembershipByID = async (req, res) => {
     try {
 
         const { id } = req.params;
+        const today = getTodayInIndia();
 
         const [memberships] = await db.query(`
             SELECT 
@@ -122,7 +133,12 @@ const getMembershipByID = async (req, res) => {
                 mt.price,
                 m.start_date,
                 m.expiry_date,
-                m.status,
+                CASE
+                    WHEN m.status = 'active'
+                        AND (m.expiry_date IS NULL OR m.expiry_date < ?)
+                    THEN 'expired'
+                    ELSE m.status
+                END AS status,
                 m.auto_renew,
                 m.created_at,
                 m.updated_at
@@ -132,7 +148,7 @@ const getMembershipByID = async (req, res) => {
             INNER JOIN membership_types mt 
                 ON m.membership_type_id = mt.id
             WHERE m.id = ?
-        `, [id]);
+        `, [today, id]);
 
         if (memberships.length === 0) {
             return res.status(404).json({
@@ -259,14 +275,7 @@ const createMembership = async (req, res) => {
         // Get today's date
         // ---------------------------------------------
 
-        const today = new Date();
-
-        const todayFormatted =
-            today.getFullYear() +
-            "-" +
-            String(today.getMonth() + 1).padStart(2, "0") +
-            "-" +
-            String(today.getDate()).padStart(2, "0");
+        const todayFormatted = getTodayInIndia();
 
 
         // ---------------------------------------------
@@ -286,15 +295,22 @@ const createMembership = async (req, res) => {
         // Check existing active membership
         // ---------------------------------------------
 
-        const [existingMembership] = await db.query(
-            `SELECT id
+        const [existingMemberships] = await db.query(
+            `SELECT
+                id,
+                status,
+                DATE_FORMAT(expiry_date, '%Y-%m-%d') AS expiry_date
              FROM memberships
              WHERE user_id = ?
              AND status = 'active'`,
             [user_id]
         );
 
-        if (existingMembership.length > 0) {
+        if (
+            existingMemberships.some((membership) =>
+                isMembershipCurrent(membership, todayFormatted)
+            )
+        ) {
             return res.status(400).json({
                 success: false,
                 message: "User already has an active membership"
@@ -539,9 +555,13 @@ const updateMembership = async (req, res) => {
         // ---------------------------------------------
 
         if (newStatus === "active") {
+            const today = getTodayInIndia();
 
-            const [duplicateMembership] = await db.query(
-                `SELECT id
+            const [duplicateMemberships] = await db.query(
+                `SELECT
+                    id,
+                    status,
+                    DATE_FORMAT(expiry_date, '%Y-%m-%d') AS expiry_date
                  FROM memberships
                  WHERE user_id = ?
                  AND status = 'active'
@@ -549,7 +569,11 @@ const updateMembership = async (req, res) => {
                 [newUserId, id]
             );
 
-            if (duplicateMembership.length > 0) {
+            if (
+                duplicateMemberships.some((membership) =>
+                    isMembershipCurrent(membership, today)
+                )
+            ) {
                 return res.status(400).json({
                     success: false,
                     message: "User already has an active membership"
@@ -587,14 +611,7 @@ const updateMembership = async (req, res) => {
 
             // Get today's date
 
-            const today = new Date();
-
-            const todayFormatted =
-                today.getFullYear() +
-                "-" +
-                String(today.getMonth() + 1).padStart(2, "0") +
-                "-" +
-                String(today.getDate()).padStart(2, "0");
+            const todayFormatted = getTodayInIndia();
 
 
             // Start date cannot be past
