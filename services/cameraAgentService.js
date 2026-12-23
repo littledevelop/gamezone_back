@@ -386,9 +386,13 @@ const initializeCameraAgentWebSocket = (httpServer) => {
             );
         });
 
-        ws.on("close", () => {
+        ws.on("close", (code, reason) => {
             clearTimeout(authenticationTimeout);
 
+            console.log("Camera Agent WebSocket closed:", {
+                code,
+                reason: reason.toString()
+            });
             if (
                 authenticatedAgent &&
                 connectedAgents.get(authenticatedAgent.id) === ws

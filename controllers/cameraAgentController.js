@@ -1,6 +1,19 @@
 
 const cameraAgentService = require("../services/cameraAgentService");
 
+cameraAgentService.agentEvents.on("command_result", ({ agentId, message }) => {
+    if (message.success) {
+        console.log(
+            `Camera Agent ${agentId}: Command ${message.requestId} executed successfully`
+        );
+    } else {
+        console.error(
+            `Camera Agent ${agentId}: Command ${message.requestId} failed:`,
+            message.message
+        );
+    }
+});
+
 // =====================================================
 // CREATE CAMERA AGENT
 // POST /api/camera-agents
