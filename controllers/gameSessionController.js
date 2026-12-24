@@ -641,14 +641,19 @@ const getGameSessionById = async (req, res) => {
             INNER JOIN users u ON u.id = gs.user_id
             INNER JOIN games g ON g.id = gs.game_id
             INNER JOIN gaming_stations st ON st.id = gs.station_id
-            LEFT JOIN video_recordings vr ON vr.id = (
-                SELECT vr2.id
-                FROM video_recordings vr2
-                WHERE vr2.session_id = gs.id
-                  AND vr2.recording_status = 'completed'
-                ORDER BY vr2.id DESC
-                LIMIT 1
-            )
+            LEFT JOIN (
+    SELECT vr1.*
+    FROM video_recordings vr1
+    INNER JOIN (
+        SELECT
+            session_id,
+            MAX(id) AS latest_id
+        FROM video_recordings
+        WHERE recording_status = 'completed'
+        GROUP BY session_id
+    ) latest
+        ON latest.latest_id = vr1.id
+) vr ON vr.session_id = gs.id
             WHERE gs.id = ?
             ${accessCondition}
             `,
