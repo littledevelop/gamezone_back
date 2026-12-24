@@ -327,6 +327,40 @@ const activateCameraAgent = async (req, res) => {
 // Admin only
 // =====================================================
 
+const rotateCameraAgentToken = async (req, res) => {
+    try {
+        const agentId = Number(req.params.id);
+
+        if (!Number.isSafeInteger(agentId) || agentId <= 0) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid Camera Agent ID"
+            });
+        }
+
+        const newToken = await cameraAgentService.rotateCameraAgentToken(agentId);
+
+        if (!newToken) {
+            return res.status(404).json({
+                success: false,
+                message: "Active Camera Agent not found"
+            });
+        }
+
+        return res.status(200).json({
+            success: true,
+            message: "Camera Agent token rotated successfully.",
+            data: { deviceToken: newToken }
+        });
+    } catch (error) {
+        console.error("Rotate Camera Agent Token Error:", error.message);
+        return res.status(500).json({
+            success: false,
+            message: "Failed to rotate Camera Agent token"
+        });
+    }
+};
+
 const sendCameraCommand = async (req, res) => {
     try {
         const agentId = Number(req.params.id);
@@ -408,4 +442,5 @@ module.exports = {
     disableCameraAgent,
     activateCameraAgent,
     sendCameraCommand,
+    rotateCameraAgentToken,
 };
