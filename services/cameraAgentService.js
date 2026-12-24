@@ -5,11 +5,14 @@ const crypto = require("crypto");
 const { EventEmitter } = require("events");
 
 const connectedAgents = new Map();
+const connectedAgentSites = new Map();
 const agentEvents = new EventEmitter();
+const pendingCommands = new Map();
 
 const AGENT_WS_PATH = "/camera-agent";
 const MAX_MESSAGE_SIZE = 16 * 1024;
 const HEARTBEAT_INTERVAL = 30000;
+const COMMAND_TIMEOUT_MS = 650000;
 
 // =====================================================
 // TOKEN UTILITIES
@@ -135,6 +138,14 @@ const disableCameraAgent = async (agentId) => {
     if (socket) {
         socket.close(1008, "Agent disabled");
         connectedAgents.delete(Number(agentId));
+
+        const siteConnection = connectedAgentSites.get(
+            socket.cameraAgentSiteCode
+        );
+
+        if (siteConnection?.socket === socket) {
+            connectedAgentSites.delete(socket.cameraAgentSiteCode);
+        }
     }
 
     return result.affectedRows > 0;
@@ -155,6 +166,48 @@ const activateCameraAgent = async (agentId) => {
 
     return result.affectedRows > 0;
 };
+
+
+// =====================================================
+// ROTATE CAMERA AGENT DEVICE TOKEN
+// Admin only - return new token once
+// =====================================================
+
+const rotateCameraAgentToken = async (agentId) => {
+    const newToken = generateDeviceToken();
+    const newTokenHash = hashDeviceToken(newToken);
+
+    const [result] = await db.query(
+        `UPDATE camera_agents
+         SET device_token_hash = ?
+         WHERE id = ? AND status = 'active'`,
+        [newTokenHash, agentId]
+    );
+
+    if (result.affectedRows === 0) {
+        return null;
+    }
+
+    // Close existing connection, if any
+    const socket = connectedAgents.get(Number(agentId));
+
+    if (socket) {
+        connectedAgents.delete(Number(agentId));
+
+        const siteCode = socket.cameraAgentSiteCode;
+        const siteConnection = connectedAgentSites.get(siteCode);
+
+        if (siteConnection?.socket === socket) {
+            connectedAgentSites.delete(siteCode);
+        }
+
+        socket.close(1008, "Device token rotated");
+    }
+
+    return newToken;
+};
+
+
 // =====================================================
 // AUTHENTICATE CONNECTED WINDOWS AGENT
 // =====================================================
@@ -164,9 +217,9 @@ const authenticateAgent = async (deviceUuid, deviceToken) => {
         typeof deviceUuid !== "string" ||
         typeof deviceToken !== "string"
     ) {
+        console.error("[Agent Auth] Missing or invalid credential fields");
         return null;
     }
-
     const [rows] = await db.query(
         `SELECT
             id,
@@ -182,18 +235,21 @@ const authenticateAgent = async (deviceUuid, deviceToken) => {
     );
 
     if (!rows.length) {
+        console.error("[Agent Auth] Agent UUID not found in database");
         return null;
     }
 
     const agent = rows[0];
 
     if (agent.status !== "active") {
+        console.error("[Agent Auth] Agent is not active. Agent ID:", agent.id);
         return null;
     }
 
     const suppliedHash = hashDeviceToken(deviceToken);
 
     if (!safeCompare(suppliedHash, agent.device_token_hash)) {
+        console.error("[Agent Auth] Token hash mismatch. Agent ID:", agent.id);
         return null;
     }
 
@@ -232,6 +288,76 @@ const sendCommandToAgent = (agentId, command) => {
     socket.send(JSON.stringify(command));
 
     return true;
+};
+
+const sendCommandAndWait = (
+    agentId,
+    { command, payload },
+    timeoutMs = COMMAND_TIMEOUT_MS
+) => new Promise((resolve, reject) => {
+    const socket = connectedAgents.get(Number(agentId));
+
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+        reject(new Error("Camera Agent is offline"));
+        return;
+    }
+
+    if (
+        !Number.isSafeInteger(timeoutMs) ||
+        timeoutMs <= 0 ||
+        timeoutMs > COMMAND_TIMEOUT_MS
+    ) {
+        reject(new Error("Invalid Camera Agent command timeout"));
+        return;
+    }
+
+    const requestId = crypto.randomUUID();
+    const timer = setTimeout(() => {
+        pendingCommands.delete(requestId);
+        reject(new Error(`Camera Agent command timed out after ${timeoutMs} ms`));
+    }, timeoutMs);
+
+    pendingCommands.set(requestId, {
+        agentId: Number(agentId),
+        socket,
+        command,
+        timer,
+        resolve,
+        reject
+    });
+
+    try {
+        socket.send(JSON.stringify({
+            type: "command",
+            requestId,
+            command,
+            payload
+        }), (error) => {
+            if (!error) return;
+
+            const pending = pendingCommands.get(requestId);
+
+            if (!pending) return;
+
+            clearTimeout(pending.timer);
+            pendingCommands.delete(requestId);
+            pending.reject(error);
+        });
+    } catch (error) {
+        clearTimeout(timer);
+        pendingCommands.delete(requestId);
+        reject(error);
+    }
+});
+
+const failCommandsForSocket = (socket, error) => {
+    for (const [requestId, pending] of pendingCommands) {
+        if (pending.socket !== socket) continue;
+
+        clearTimeout(pending.timer);
+        pendingCommands.delete(requestId);
+        pending.reject(error);
+    }
 };
 
 // =====================================================
@@ -276,15 +402,18 @@ const initializeCameraAgentWebSocket = (httpServer) => {
     });
 
     wss.on("connection", (ws) => {
+        console.log("[Agent WS] New connection received");
         let authenticatedAgent = null;
 
         const authenticationTimeout = setTimeout(() => {
             if (!authenticatedAgent) {
+                console.error("[Agent WS] Authentication timeout");
                 ws.close(1008, "Authentication timeout");
             }
         }, 10000);
 
         ws.on("message", async (rawMessage) => {
+            console.log("[Agent WS] Message received");
             let message;
 
             try {
@@ -296,6 +425,7 @@ const initializeCameraAgentWebSocket = (httpServer) => {
 
             // First message must authenticate the device.
             if (!authenticatedAgent) {
+                console.log("[Agent WS] First message type:", message.type);
                 if (message.type !== "authenticate") {
                     ws.close(1008, "Authentication required");
                     return;
@@ -313,12 +443,20 @@ const initializeCameraAgentWebSocket = (httpServer) => {
                     }
 
                     authenticatedAgent = agent;
+                    console.log("[Agent WS] Authentication successful. Agent ID:", agent.id);
+                    ws.cameraAgentSiteCode = agent.siteCode;
 
                     clearTimeout(authenticationTimeout);
 
                     const previousSocket = connectedAgents.get(agent.id);
+                    const previousSiteConnection =
+                        connectedAgentSites.get(agent.siteCode);
 
                     connectedAgents.set(agent.id, ws);
+                    connectedAgentSites.set(agent.siteCode, {
+                        agentId: agent.id,
+                        socket: ws
+                    });
 
                     if (
                         previousSocket &&
@@ -327,6 +465,23 @@ const initializeCameraAgentWebSocket = (httpServer) => {
                         previousSocket.close(
                             1000,
                             "Replaced by a newer connection"
+                        );
+                    }
+
+                    if (
+                        previousSiteConnection &&
+                        previousSiteConnection.socket !== ws
+                    ) {
+                        if (
+                            connectedAgents.get(previousSiteConnection.agentId) ===
+                            previousSiteConnection.socket
+                        ) {
+                            connectedAgents.delete(previousSiteConnection.agentId);
+                        }
+
+                        previousSiteConnection.socket.close(
+                            1000,
+                            "Replaced by the active production agent for this site"
                         );
                     }
 
@@ -373,6 +528,19 @@ const initializeCameraAgentWebSocket = (httpServer) => {
             }
 
             if (message.type === "command_result") {
+                const pending = pendingCommands.get(message.requestId);
+
+                if (
+                    pending &&
+                    pending.agentId === authenticatedAgent.id &&
+                    pending.socket === ws &&
+                    pending.command === message.command
+                ) {
+                    clearTimeout(pending.timer);
+                    pendingCommands.delete(message.requestId);
+                    pending.resolve(message);
+                }
+
                 agentEvents.emit("command_result", {
                     agentId: authenticatedAgent.id,
                     message
@@ -388,6 +556,10 @@ const initializeCameraAgentWebSocket = (httpServer) => {
 
         ws.on("close", (code, reason) => {
             clearTimeout(authenticationTimeout);
+            failCommandsForSocket(
+                ws,
+                new Error("Camera Agent disconnected before acknowledging the command")
+            );
 
             console.log("Camera Agent WebSocket closed:", {
                 code,
@@ -402,6 +574,14 @@ const initializeCameraAgentWebSocket = (httpServer) => {
                 console.log(
                     `Camera Agent disconnected: ${authenticatedAgent.deviceName}`
                 );
+            }
+
+            const siteConnection = connectedAgentSites.get(
+                authenticatedAgent?.siteCode
+            );
+
+            if (siteConnection?.socket === ws) {
+                connectedAgentSites.delete(authenticatedAgent.siteCode);
             }
         });
 
@@ -451,9 +631,11 @@ module.exports = {
     createCameraAgent,
     getAllCameraAgents,
     disableCameraAgent,
+    rotateCameraAgentToken,
     activateCameraAgent,
     initializeCameraAgentWebSocket,
     sendCommandToAgent,
+    sendCommandAndWait,
     getOnlineAgentIds,
     agentEvents
 };

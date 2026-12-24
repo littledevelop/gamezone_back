@@ -7,11 +7,15 @@ const {
     assignCameraToGame,
     removeCameraFromGame
 } = require("../controllers/gameCameraController");
+const authMiddleware = require("../middleware/authMiddleware");
+const roleMiddleware = require("../middleware/roleMiddleware");
 
 
 // GET cameras assigned to a game
 router.get(
     "/game/:gameId",
+    authMiddleware,
+    roleMiddleware("Admin", "Staff"),
     getCamerasByGame
 );
 
@@ -19,6 +23,8 @@ router.get(
 // Assign camera to game
 router.post(
     "/",
+    authMiddleware,
+    roleMiddleware("Admin"),
     assignCameraToGame
 );
 
@@ -26,6 +32,8 @@ router.post(
 // Remove camera from game
 router.delete(
     "/:id",
+    authMiddleware,
+    roleMiddleware("Admin"),
     removeCameraFromGame
 );
 

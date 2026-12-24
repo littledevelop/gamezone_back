@@ -1,2 +1,8 @@
 ﻿.env
 node_modules/
+.env.*
+!.env.example
+uploads/
+*.pem
+TiDB Cloud Zestopia details.txt
+gamezone_db_tidb_import.sql

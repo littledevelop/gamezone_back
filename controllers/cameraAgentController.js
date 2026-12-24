@@ -1,5 +1,6 @@
 
 const cameraAgentService = require("../services/cameraAgentService");
+const db = require("../config/db");
 
 cameraAgentService.agentEvents.on("command_result", ({ agentId, message }) => {
     if (message.success) {
@@ -9,7 +10,7 @@ cameraAgentService.agentEvents.on("command_result", ({ agentId, message }) => {
     } else {
         console.error(
             `Camera Agent ${agentId}: Command ${message.requestId} failed:`,
-            message.message
+            message.error || message.message || "Unknown camera command error"
         );
     }
 });
@@ -78,6 +79,162 @@ const getAllCameraAgents = async (req, res) => {
         return res.status(500).json({
             success: false,
             message: "Failed to fetch Camera Agents"
+        });
+    }
+};
+
+const getCameraMappings = async (req, res) => {
+    try {
+        const [rows] = await db.query(
+            `
+            SELECT
+                c.id AS camera_id,
+                c.camera_name,
+                c.camera_code,
+                c.status AS camera_status,
+                cac.agent_id,
+                ca.device_name AS agent_name,
+                ca.site_code,
+                ca.status AS agent_status,
+                cac.camera_service_key,
+                cac.device_camera_name,
+                cac.status AS mapping_status
+            FROM cameras c
+            LEFT JOIN camera_agent_cameras cac
+                ON cac.camera_id = c.id
+            LEFT JOIN camera_agents ca
+                ON ca.id = cac.agent_id
+            ORDER BY c.id ASC
+            `
+        );
+        const onlineAgentIds = new Set(
+            cameraAgentService.getOnlineAgentIds()
+        );
+
+        return res.status(200).json({
+            success: true,
+            count: rows.length,
+            data: rows.map(camera => ({
+                ...camera,
+                isOnline: camera.agent_id
+                    ? onlineAgentIds.has(Number(camera.agent_id))
+                    : false
+            }))
+        });
+    } catch (error) {
+        console.error("Get Camera Mappings Error:", error.message);
+
+        return res.status(500).json({
+            success: false,
+            message: "Failed to fetch Camera Agent mappings"
+        });
+    }
+};
+
+const upsertCameraMapping = async (req, res) => {
+    try {
+        const cameraId = Number(req.params.cameraId);
+        const {
+            agent_id: agentIdValue,
+            camera_service_key: cameraServiceKey,
+            device_camera_name: deviceCameraName
+        } = req.body || {};
+        const agentId = Number(agentIdValue);
+
+        if (!Number.isSafeInteger(cameraId) || cameraId <= 0) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid camera ID"
+            });
+        }
+
+        if (!Number.isSafeInteger(agentId) || agentId <= 0) {
+            return res.status(400).json({
+                success: false,
+                message: "Valid agent_id is required"
+            });
+        }
+
+        if (
+            typeof cameraServiceKey !== "string" ||
+            !/^camera_\d+$/.test(cameraServiceKey.trim())
+        ) {
+            return res.status(400).json({
+                success: false,
+                message: "camera_service_key must use the camera_N format"
+            });
+        }
+
+        if (
+            typeof deviceCameraName !== "string" ||
+            !deviceCameraName.trim()
+        ) {
+            return res.status(400).json({
+                success: false,
+                message: "device_camera_name is required"
+            });
+        }
+
+        const [cameras] = await db.query(
+            `SELECT id FROM cameras WHERE id = ? AND status = 'active'`,
+            [cameraId]
+        );
+
+        if (!cameras.length) {
+            return res.status(404).json({
+                success: false,
+                message: "Active camera not found"
+            });
+        }
+
+        const [agents] = await db.query(
+            `SELECT id FROM camera_agents WHERE id = ? AND status = 'active'`,
+            [agentId]
+        );
+
+        if (!agents.length) {
+            return res.status(404).json({
+                success: false,
+                message: "Active Camera Agent not found"
+            });
+        }
+
+        await db.query(
+            `
+            INSERT INTO camera_agent_cameras
+                (agent_id, camera_id, camera_service_key, device_camera_name, status)
+            VALUES (?, ?, ?, ?, 'active')
+            ON DUPLICATE KEY UPDATE
+                agent_id = VALUES(agent_id),
+                camera_service_key = VALUES(camera_service_key),
+                device_camera_name = VALUES(device_camera_name),
+                status = 'active'
+            `,
+            [
+                agentId,
+                cameraId,
+                cameraServiceKey.trim(),
+                deviceCameraName.trim()
+            ]
+        );
+
+        return res.status(200).json({
+            success: true,
+            message: "Camera Agent mapping saved successfully"
+        });
+    } catch (error) {
+        console.error("Save Camera Mapping Error:", error.message);
+
+        if (error.code === "ER_DUP_ENTRY") {
+            return res.status(409).json({
+                success: false,
+                message: "That Camera Service ID is already mapped to this agent"
+            });
+        }
+
+        return res.status(500).json({
+            success: false,
+            message: "Failed to save Camera Agent mapping"
         });
     }
 };
@@ -202,26 +359,34 @@ const sendCameraCommand = async (req, res) => {
             });
         }
 
-        const requestId = require("crypto").randomUUID();
+        let result;
 
-        const sent = cameraAgentService.sendCommandToAgent(agentId, {
-            type: "command",
-            requestId,
-            command,
-            payload
-        });
+        try {
+            result = await cameraAgentService.sendCommandAndWait(
+                agentId,
+                { command, payload }
+            );
+        } catch (error) {
+            return res.status(
+                error.message.includes("timed out") ? 504 : 409
+            ).json({
+                success: false,
+                message: error.message
+            });
+        }
 
-        if (!sent) {
+        if (!result.success) {
             return res.status(409).json({
                 success: false,
-                message: "Camera Agent is offline"
+                message: result.error || "Camera command failed",
+                data: result.data || null
             });
         }
 
         return res.status(200).json({
             success: true,
-            message: "Command sent to Camera Agent",
-            requestId
+            message: "Camera command completed",
+            data: result.data || null
         });
 
     } catch (error) {
@@ -238,6 +403,8 @@ const sendCameraCommand = async (req, res) => {
 module.exports = {
     createCameraAgent,
     getAllCameraAgents,
+    getCameraMappings,
+    upsertCameraMapping,
     disableCameraAgent,
     activateCameraAgent,
     sendCameraCommand,
